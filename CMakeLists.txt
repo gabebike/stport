@@ -24,6 +24,8 @@ add_executable(smash_tennis
     src/main.cpp
     src/assets/asset_loader.cpp
     src/sim/ball.cpp
+    src/sim/match.cpp
+    src/render/player_sprite.cpp
     src/render/renderer.cpp
     src/audio/audio.cpp
 )

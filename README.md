@@ -30,3 +30,16 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 .\build\smash_tennis.exe
 ```
+
+## Controles (Partido base 1P vs CPU)
+
+- **Movimiento / Apuntado**: Flechas o `WASD`
+- **Saque / Drive**: `Z` o `Espacio` (pulsar una vez para lanzar el toss, otra para golpear)
+- **Slice / Cortada**: `X`
+- **Globo (Lob)**: `C`
+- **Smash**: `V`
+- **Pistas (`0..9`)**: `1..0` o `[` / `]`
+- **Cambiar jugadores**: `F1` / `F2` (J1) y `F3` / `F4` (CPU/J2)
+- **Modo Demo CPU vs CPU**: `F5`
+- **Líneas Singles / Doubles**: `Tab`
+- **Reiniciar partido**: `R` | **Salir**: `Esc`

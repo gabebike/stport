@@ -817,6 +817,159 @@ def extract_fonts_ui_and_sprites(rom: bytes, out_dir: Path) -> None:
         gimmicks.extend(gdec[:4096])
     (out_dir / "metadata" / "gimmick_maps_80F6E2.bin").write_bytes(bytes(gimmicks))
 
+    # 5. Export compact STSP binary pack with all 26 players, 24 dual-palettes,
+    # all 90 animations ($80:9487), OAM layouts, and sprite CHR banks $86..$8F.
+    export_player_sprites_bin(rom, out_dir / "metadata" / "player_sprites.bin")
+
+
+def export_player_sprites_bin(rom: bytes, path: Path) -> None:
+    """Export ROM-exact player records, dual palettes, 90 animations, OAM layouts, and $86..$8F banks."""
+    # Players ($81:8000)
+    ptbl = snes_to_offset(0x81, 0x8000)
+    player_structs = bytearray()
+    for idx in range(26):
+        ptr = rom[ptbl + idx * 2] | (rom[ptbl + idx * 2 + 1] << 8)
+        rec = rom[snes_to_offset(0x81, ptr) : snes_to_offset(0x81, ptr) + 0x37]
+        head_flag = 1 if rec[8] != 0 else 0
+        player_structs.extend(
+            struct.pack(
+                "<BBBBBBBBB3B5B3B",
+                idx,
+                rec[8],
+                rec[9],
+                head_flag,
+                rec[10],
+                rec[11],
+                rec[12],
+                rec[13],
+                rec[14],
+                0,
+                0,
+                0,
+                rec[0x2B],
+                rec[0x2C],
+                rec[0x2D],
+                rec[0x2E],
+                rec[0x2F],
+                rec[0x30],
+                rec[0x31],
+                rec[0x32],
+            )
+        )
+
+    # 24 dual palettes ($99:8D94 head/racket, $99:9094 body)
+    pal_bytes = bytearray()
+    for p_idx in range(24):
+        for base_addr in (0x8D94, 0x9094):
+            off = snes_to_offset(0x99, base_addr) + p_idx * 32
+            for c in range(16):
+                w = rom[off + c * 2] | (rom[off + c * 2 + 1] << 8)
+                pal_bytes.extend(bgr555_to_rgba(w, transparent=(c == 0)))
+
+    # 6 body offsets ($81:A22F)
+    a22f_off = snes_to_offset(0x81, 0xA22F)
+    body_offsets = [
+        (rom[a22f_off + i * 4] | (rom[a22f_off + i * 4 + 1] << 8))
+        | ((rom[a22f_off + i * 4 + 2] | (rom[a22f_off + i * 4 + 3] << 8)) << 16)
+        for i in range(6)
+    ]
+
+    # 90 animations ($80:9487)
+    anim_tbl = snes_to_offset(0x80, 0x9487)
+    anim_headers = bytearray()
+    frame_parts_bin = bytearray()
+    oam_quads_bin = bytearray()
+    total_frames = 0
+    total_oam = 0
+
+    for anim_idx in range(90):
+        anim_ptr = rom[anim_tbl + anim_idx * 2] | (rom[anim_tbl + anim_idx * 2 + 1] << 8)
+        ao = snes_to_offset(0x80, anim_ptr)
+        nf = rom[ao] | (rom[ao + 1] << 8)
+        dur = rom[ao + 2] | (rom[ao + 3] << 8)
+        lp = rom[ao + 4] | (rom[ao + 5] << 8)
+        anim_headers.extend(struct.pack("<HHHH", nf, dur, lp, total_frames))
+
+        for fi in range(nf):
+            fptr = rom[ao + 6 + fi * 2] | (rom[ao + 6 + fi * 2 + 1] << 8)
+            fo = snes_to_off_80(fptr)
+            for p in range(3):
+                pp = rom[fo + p * 2] | (rom[fo + p * 2 + 1] << 8)
+                po = snes_to_off_80(pp)
+                dma_m = rom[po]
+                chr_i = rom[po + 1]
+                oam_p = rom[po + 2] | (rom[po + 3] << 8)
+                part_dx = struct.unpack("<h", rom[po + 4 : po + 6])[0]
+                part_dy = struct.unpack("<h", rom[po + 6 : po + 8])[0]
+
+                if dma_m < 4:
+                    part_type = 0
+                    to = snes_to_offset(0x80, 0xBE7F) + chr_i * 3
+                elif dma_m < 10:
+                    part_type = 1
+                    to = snes_to_offset(0x80, 0xC00B) + chr_i * 3
+                else:
+                    part_type = 2
+                    to = snes_to_offset(0x80, 0xC2DE) + chr_i * 3
+                base24 = rom[to] | (rom[to + 1] << 8) | (rom[to + 2] << 16)
+
+                oo = snes_to_off_80(oam_p)
+                cnt = rom[oo] | (rom[oo + 1] << 8)
+                first_oam = total_oam
+                for ti in range(cnt):
+                    tx = struct.unpack("<h", rom[oo + 2 + ti * 6 : oo + 4 + ti * 6])[0]
+                    ty = struct.unpack("<h", rom[oo + 4 + ti * 6 : oo + 6 + ti * 6])[0]
+                    ta = rom[oo + 6 + ti * 6] | (rom[oo + 7 + ti * 6] << 8)
+                    tnum = ta & 0xFF
+                    flags = (1 if (ta & 0x4000) else 0) | (2 if (ta & 0x8000) else 0)
+                    oam_quads_bin.extend(struct.pack("<hhBBBB", tx, ty, tnum, flags, 0, 0))
+                    total_oam += 1
+
+                frame_parts_bin.extend(
+                    struct.pack(
+                        "<BBBBhhIHH",
+                        dma_m,
+                        chr_i,
+                        part_type,
+                        0,
+                        part_dx,
+                        part_dy,
+                        base24,
+                        first_oam,
+                        cnt,
+                    )
+                )
+            total_frames += 1
+
+    # Contiguous ROM banks $86..$8F (file offsets 0x30000..0x7FFFF = 327,680 bytes)
+    chr_banks = rom[0x30000:0x80000]
+
+    header = struct.pack(
+        "<4sIIIII",
+        b"STSP",
+        1,
+        26,
+        90,
+        total_frames,
+        total_oam,
+    )
+    payload = bytearray()
+    payload.extend(header)
+    payload.extend(player_structs)
+    payload.extend(pal_bytes)
+    payload.extend(struct.pack("<6I", *body_offsets))
+    payload.extend(anim_headers)
+    payload.extend(frame_parts_bin)
+    payload.extend(oam_quads_bin)
+    payload.extend(chr_banks)
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(bytes(payload))
+
+
+def snes_to_off_80(addr: int) -> int:
+    return snes_to_offset(0x80, addr)
+
     # 4. Title / Attract / Character Select / Debug UI sheets (raw decoded CHR sheets + screens)
     ui_dir = out_dir / "graphics" / "ui"
     ui_dir.mkdir(parents=True, exist_ok=True)

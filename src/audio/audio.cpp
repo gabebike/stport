@@ -49,8 +49,11 @@ bool AudioEngine::init(const std::filesystem::path& wav_dir, std::string& err) {
     load_wav_clip("hit", wav_dir / "01_match_base_sfx_slot00_0x2000.wav");
     load_wav_clip("bounce", wav_dir / "01_match_base_sfx_slot01_0x26B7.wav");
     load_wav_clip("net", wav_dir / "01_match_base_sfx_slot02_0x2B1C.wav");
+    load_wav_clip("out", wav_dir / "01_match_base_sfx_slot06_0x3827.wav");
+    load_wav_clip("fault", wav_dir / "01_match_base_sfx_slot08_0x439D.wav");
     load_wav_clip("cursor", wav_dir / "02_menu_base_sfx_slot00_0x2000.wav");
     load_wav_clip("confirm", wav_dir / "02_menu_base_sfx_slot01_0x357B.wav");
+    load_wav_clip("win", wav_dir / "02_menu_base_sfx_slot13_0x6D10.wav");
 
     SDL_AudioSpec desired{};
     desired.freq = 32000;

@@ -88,10 +88,8 @@ bool SnesRenderer::init(const AssetBundle& assets, std::string& err) {
     font_tex_ = create_texture(assets.font_img);
     ball_tex_ = create_texture(assets.ball_img);
     obj_common_tex_ = create_texture(assets.obj_common_img);
-    female_body_tex_ = create_texture(assets.female_body_img);
-    head_tex_ = create_texture(assets.head_img);
 
-    if (!font_tex_ || !ball_tex_ || !obj_common_tex_ || !female_body_tex_ || !head_tex_) {
+    if (!font_tex_ || !ball_tex_ || !obj_common_tex_) {
         err = "Failed to upload extracted sprite/font textures";
         return false;
     }
@@ -115,8 +113,6 @@ void SnesRenderer::shutdown() {
     destroy(font_tex_);
     destroy(ball_tex_);
     destroy(obj_common_tex_);
-    destroy(female_body_tex_);
-    destroy(head_tex_);
     destroy(snes_target_);
 
     if (renderer_) {
@@ -152,15 +148,15 @@ void SnesRenderer::draw_court(int court_id, bool doubles_mode, int cam_x, int ca
 }
 
 void SnesRenderer::draw_ball(const BallState& ball, int cam_x, int cam_y) {
-    // Draw shadow from obj_common_tex (tile row 4 col 3..5 in 16-tile sheet -> small/med shadow)
     const int sx = static_cast<int>(std::lround(ball.x)) - cam_x;
     const int sy = static_cast<int>(std::lround(ball.z)) - cam_y;
 
+    // Ground shadow
     SDL_Rect shadow_src{3 * 8, 4 * 8, 8, 8};
     SDL_Rect shadow_dst{sx - 4, sy - 4, 8, 8};
     SDL_RenderCopy(renderer_, obj_common_tex_, &shadow_src, &shadow_dst);
 
-    // Select ball tile size from height & Z depth ($81:8D85 has 11 columns x 2 rows of 8x8 ball frames)
+    // Ball height + Z-depth sprite selection from $81:8D85
     const int size_frame = std::clamp(static_cast<int>((ball.z - 160.0) / 48.0), 0, 2);
     const int ball_y_px = static_cast<int>(std::lround(ball.z - ball.y)) - cam_y;
 
@@ -169,14 +165,58 @@ void SnesRenderer::draw_ball(const BallState& ball, int cam_x, int cam_y) {
     SDL_RenderCopy(renderer_, ball_tex_, &ball_src, &ball_dst);
 }
 
-void SnesRenderer::draw_player_preview(int cam_x, int cam_y) {
-    // Draw chair umpire sprite from extracted court0 obj_4000 (sitting umpire + chair tiles)
-    // and sample player sprite tiles from extracted bank_8C/bank_86 to verify OAM rendering.
-    const int ump_x = 390 - cam_x;
+void SnesRenderer::draw_player(
+    const PlayerState& player,
+    PlayerSpriteBank& sprite_bank,
+    int cam_x,
+    int cam_y
+) {
+    const int px = static_cast<int>(std::lround(player.x)) - cam_x;
+    const int py = static_cast<int>(std::lround(player.z)) - cam_y;
+
+    // Ground shadow under feet
+    SDL_Rect sh_src{4 * 8, 4 * 8, 16, 8};
+    SDL_Rect sh_dst{px - 8, py - 4, 16, 8};
+    SDL_RenderCopy(renderer_, obj_common_tex_, &sh_src, &sh_dst);
+
+    SDL_Texture* tex = sprite_bank.get_texture(
+        renderer_,
+        player.character_idx,
+        player.anim_idx,
+        player.anim_frame
+    );
+    if (tex) {
+        // Sprite origin in 64x64 composed texture is (32, 48)
+        SDL_Rect dst{px - 32, py - 48, 64, 64};
+        SDL_RenderCopy(renderer_, tex, nullptr, &dst);
+    }
+}
+
+void SnesRenderer::draw_match_entities(
+    const MatchState& match,
+    PlayerSpriteBank& sprite_bank,
+    int cam_x,
+    int cam_y
+) {
+    // Chair umpire from extracted court0 obj_4000
+    const int ump_x = 392 - cam_x;
     const int ump_y = 224 - cam_y;
     SDL_Rect ump_src{0, 6 * 8, 24, 24};
     SDL_Rect ump_dst{ump_x, ump_y, 24, 24};
     SDL_RenderCopy(renderer_, obj_common_tex_, &ump_src, &ump_dst);
+
+    // Z-order far player -> ball (if far side) -> near player -> ball (if near side)
+    const auto& far_p = match.players[0].is_near ? match.players[1] : match.players[0];
+    const auto& near_p = match.players[0].is_near ? match.players[0] : match.players[1];
+
+    draw_player(far_p, sprite_bank, cam_x, cam_y);
+    if (match.ball.z <= 248.0) {
+        draw_ball(match.ball, cam_x, cam_y);
+    }
+    draw_player(near_p, sprite_bank, cam_x, cam_y);
+    if (match.ball.z > 248.0) {
+        draw_ball(match.ball, cam_x, cam_y);
+    }
 }
 
 void SnesRenderer::draw_text(int x, int y, const std::string& text, SDL_Color tint) {
@@ -196,43 +236,60 @@ void SnesRenderer::draw_text(int x, int y, const std::string& text, SDL_Color ti
     SDL_SetTextureColorMod(font_tex_, 255, 255, 255);
 }
 
-void SnesRenderer::draw_hud_panel(
+void SnesRenderer::draw_match_hud(
+    const MatchState& match,
     const CourtSpec& court,
-    bool doubles_mode,
-    const BallState& ball,
-    int cam_x,
-    int cam_y
+    const PlayerSpriteBank& sprite_bank
 ) {
     SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
-    SDL_SetRenderDrawColor(renderer_, 10, 14, 28, 185);
-    SDL_Rect bar_top{0, 0, kSnesWidth, 20};
+    SDL_SetRenderDrawColor(renderer_, 8, 12, 24, 195);
+    SDL_Rect bar_top{0, 0, kSnesWidth, 21};
     SDL_RenderFillRect(renderer_, &bar_top);
 
-    char top_buf[64];
+    const auto& p0_rec = sprite_bank.players()[static_cast<size_t>(match.players[0].character_idx)];
+    const auto& p1_rec = sprite_bank.players()[static_cast<size_t>(match.players[1].character_idx)];
+
+    char line1[64];
     std::snprintf(
-        top_buf,
-        sizeof(top_buf),
-        "%d:%-8s %s",
-        court.id,
+        line1,
+        sizeof(line1),
+        "%c%-6s S%dG%d  %c%-6s S%dG%d",
+        (match.server_slot == 0) ? '*' : ' ',
+        p0_rec.name.substr(0, 6).c_str(),
+        match.sets[0],
+        match.games[0],
+        (match.server_slot == 1) ? '*' : ' ',
+        p1_rec.name.substr(0, 6).c_str(),
+        match.sets[1],
+        match.games[1]
+    );
+    draw_text(4, 2, line1, {255, 240, 120, 255});
+
+    char line2[64];
+    std::snprintf(
+        line2,
+        sizeof(line2),
+        "PTS:%-7s %-8s %s",
+        match.score_text().c_str(),
         court.display_name.c_str(),
-        doubles_mode ? "DOUBLES" : "SINGLES"
+        match.cpu_vs_cpu ? "DEMO" : "1P"
     );
-    draw_text(4, 2, top_buf, {255, 240, 120, 255});
+    draw_text(4, 11, line2, {210, 245, 255, 255});
 
-    char call_buf[64];
-    std::snprintf(
-        call_buf,
-        sizeof(call_buf),
-        "CALL:%-10s CAM:%3d,%3d",
-        ball.last_call.c_str(),
-        cam_x,
-        cam_y
-    );
-    draw_text(4, 11, call_buf, {220, 245, 255, 255});
+    if (match.banner_timer > 0 && !match.banner_text.empty()) {
+        const int tw = static_cast<int>(match.banner_text.size()) * 8;
+        const int bx = (kSnesWidth - tw) / 2;
+        const int by = 98;
+        SDL_SetRenderDrawColor(renderer_, 10, 10, 22, 210);
+        SDL_Rect box{bx - 6, by - 4, tw + 12, 16};
+        SDL_RenderFillRect(renderer_, &box);
+        draw_text(bx + 1, by + 1, match.banner_text, {40, 0, 0, 255});
+        draw_text(bx, by, match.banner_text, {255, 235, 80, 255});
+    }
 
-    SDL_Rect bar_bot{0, kSnesHeight - 12, kSnesWidth, 12};
+    SDL_Rect bar_bot{0, kSnesHeight - 11, kSnesWidth, 11};
     SDL_RenderFillRect(renderer_, &bar_bot);
-    draw_text(4, kSnesHeight - 10, "1-0:CRT TAB:MOD SPC/Z/X:HIT", {190, 220, 255, 255});
+    draw_text(2, kSnesHeight - 10, "Z:DRV X:SLC C:LOB F1-4:PL 1-0:CRT", {185, 215, 255, 255});
 }
 
 void SnesRenderer::present() {

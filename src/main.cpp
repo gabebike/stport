@@ -1,11 +1,12 @@
 #include "assets/asset_loader.hpp"
 #include "audio/audio.hpp"
+#include "render/player_sprite.hpp"
 #include "render/renderer.hpp"
 #include "sim/ball.hpp"
+#include "sim/match.hpp"
 
 #include <SDL.h>
 #include <algorithm>
-#include <cassert>
 #include <cmath>
 #include <filesystem>
 #include <iostream>
@@ -25,44 +26,60 @@ int run_headless_verification(const std::filesystem::path& assets_root) {
         return 1;
     }
 
-    // Verify exact ROM $80:C33E court zone checks
-    if (bundle.lookup_court_zone(256, 220) != smash::CourtZone::ServiceBox) {
-        std::cerr << "[FAIL] Center service box check failed\n";
+    smash::PlayerSpriteBank sprite_bank;
+    std::string sp_err;
+    if (!sprite_bank.load(assets_root / "metadata" / "player_sprites.bin", sp_err)) {
+        std::cerr << "[FAIL] player_sprites.bin: " << sp_err << "\n";
         return 1;
     }
-    if (bundle.lookup_court_zone(256, 320) != smash::CourtZone::BackcourtIn) {
-        std::cerr << "[FAIL] Near backcourt check failed\n";
-        return 1;
-    }
-    if (bundle.lookup_court_zone(116, 320) != smash::CourtZone::DoublesAlley) {
-        std::cerr << "[FAIL] Doubles alley check failed\n";
-        return 1;
-    }
-    if (bundle.lookup_court_zone(40, 250) != smash::CourtZone::Out) {
-        std::cerr << "[FAIL] Out-of-bounds check failed\n";
+    if (sprite_bank.players().size() != 26 || sprite_bank.anim_count() != 90) {
+        std::cerr << "[FAIL] Unexpected player/anim counts\n";
         return 1;
     }
 
-    // Verify deterministic ball trajectory (dual gravity + net clearance + bounce call)
-    smash::BallState ball;
-    ball.doubles_mode = false;
-    ball.launch_shot(smash::ShotType::Drive, 256.0, 12.0, 325.0, 230.0, 215.0);
-    bool saw_bounce = false;
-    for (int f = 0; f < 120; ++f) {
-        const auto ev = ball.step(bundle, bundle.courts[0].bounce_h_0166, bundle.courts[0].bounce_v_0168);
-        if (ev.bounced) {
-            saw_bounce = true;
-            break;
+    // Verify player OAM sprite composition for male (idx 0), female (idx 13), and left-handed (idx 6)
+    std::vector<uint8_t> rgba;
+    for (int pid : {0, 6, 13}) {
+        sprite_bank.compose_frame_rgba(pid, 0, 0, rgba);
+        size_t opaque = 0;
+        for (size_t i = 3; i < rgba.size(); i += 4) {
+            if (rgba[i] > 0) ++opaque;
+        }
+        if (opaque < 100) {
+            std::cerr << "[FAIL] Player sprite composition produced too few pixels for pid=" << pid << "\n";
+            return 1;
         }
     }
-    if (!saw_bounce) {
-        std::cerr << "[FAIL] Simulated drive shot did not bounce within 120 frames\n";
+
+    // Verify exact ROM $80:C33E court zone checks
+    if (bundle.lookup_court_zone(256, 220) != smash::CourtZone::ServiceBox ||
+        bundle.lookup_court_zone(256, 320) != smash::CourtZone::BackcourtIn ||
+        bundle.lookup_court_zone(116, 320) != smash::CourtZone::DoublesAlley ||
+        bundle.lookup_court_zone(40, 250) != smash::CourtZone::Out) {
+        std::cerr << "[FAIL] Court zone LUT check failed\n";
         return 1;
     }
 
-    std::cout << "[PASS] Loaded 10 ROM courts, $98:E0D4 font, $81:8D85 ball, sprite banks, "
-                 "$80:C33E zone LUT (88x80), and verified ball physics (call="
-              << ball.last_call << ").\n";
+    // Verify deterministic CPU vs CPU match simulation (serve, rally, bounce, scoring)
+    smash::MatchState match;
+    match.init(sprite_bank, 0, 13, 0, true);
+    int hit_events = 0;
+    int bounce_events = 0;
+    for (int f = 0; f < 1800; ++f) {
+        const auto ev = match.step(bundle, sprite_bank, smash::InputState{});
+        if (ev.sfx_hit) ++hit_events;
+        if (ev.sfx_bounce) ++bounce_events;
+    }
+    if (hit_events < 2 || bounce_events < 2) {
+        std::cerr << "[FAIL] CPU vs CPU match simulation did not execute rallies (hits="
+                  << hit_events << ", bounces=" << bounce_events << ")\n";
+        return 1;
+    }
+
+    std::cout << "[PASS] Loaded 10 courts, 26 ROM players, 90 animations, $80:C33E LUT, "
+                 "and verified 1800-frame CPU match (hits="
+              << hit_events << ", bounces=" << bounce_events
+              << ", score=" << match.score_text() << ").\n";
     return 0;
 }
 
@@ -109,6 +126,13 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    smash::PlayerSpriteBank sprite_bank;
+    std::string sp_err;
+    if (!sprite_bank.load(assets_dir / "metadata" / "player_sprites.bin", sp_err)) {
+        std::cerr << "Failed to load player sprites: " << sp_err << "\n";
+        return 1;
+    }
+
     SDL_SetMainReady();
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) != 0) {
         std::cerr << "SDL_Init failed: " << SDL_GetError() << "\n";
@@ -129,21 +153,23 @@ int main(int argc, char* argv[]) {
         std::cerr << "Audio init warning: " << audio_err << "\n";
     }
 
-    int court_id = 0;
-    bool doubles_mode = true;
-    bool follow_ball = true;
-    double cam_x = 128.0; // SNES resting H_scroll = 128
-    double cam_y = 128.0; // SNES resting V_scroll = 128
+    int p1_char = 0;  // MIKE
+    int p2_char = 13; // SUSAN
+    int court_id = 0; // RESORT
+    smash::MatchState match;
+    match.init(sprite_bank, p1_char, p2_char, court_id, false);
 
-    smash::BallState ball;
-    ball.doubles_mode = doubles_mode;
-    ball.x = 256.0;
-    ball.y = 0.0;
-    ball.z = 325.0;
+    double cam_x = 128.0;
+    double cam_y = 128.0;
 
     bool running = true;
     constexpr Uint32 kFrameMs = 16; // ~60 Hz base loop
     Uint32 last_ticks = SDL_GetTicks();
+
+    bool prev_drive = false;
+    bool prev_slice = false;
+    bool prev_lob = false;
+    bool prev_smash = false;
 
     while (running) {
         SDL_Event ev;
@@ -156,86 +182,96 @@ int main(int argc, char* argv[]) {
                     running = false;
                 } else if (key >= SDLK_1 && key <= SDLK_9) {
                     court_id = static_cast<int>(key - SDLK_1);
+                    match.court_id = court_id;
                     audio.play_sfx("cursor", 0.6f);
                 } else if (key == SDLK_0) {
                     court_id = 9;
+                    match.court_id = court_id;
                     audio.play_sfx("cursor", 0.6f);
                 } else if (key == SDLK_LEFTBRACKET) {
                     court_id = (court_id + 9) % 10;
+                    match.court_id = court_id;
                     audio.play_sfx("cursor", 0.6f);
                 } else if (key == SDLK_RIGHTBRACKET) {
                     court_id = (court_id + 1) % 10;
+                    match.court_id = court_id;
                     audio.play_sfx("cursor", 0.6f);
-                } else if (key == SDLK_TAB) {
-                    doubles_mode = !doubles_mode;
-                    ball.doubles_mode = doubles_mode;
+                } else if (key == SDLK_F1) {
+                    p1_char = (p1_char + 19) % 20;
+                    match.set_characters(sprite_bank, p1_char, p2_char);
+                    audio.play_sfx("cursor", 0.6f);
+                } else if (key == SDLK_F2) {
+                    p1_char = (p1_char + 1) % 20;
+                    match.set_characters(sprite_bank, p1_char, p2_char);
+                    audio.play_sfx("cursor", 0.6f);
+                } else if (key == SDLK_F3) {
+                    p2_char = (p2_char + 19) % 20;
+                    match.set_characters(sprite_bank, p1_char, p2_char);
+                    audio.play_sfx("cursor", 0.6f);
+                } else if (key == SDLK_F4) {
+                    p2_char = (p2_char + 1) % 20;
+                    match.set_characters(sprite_bank, p1_char, p2_char);
+                    audio.play_sfx("cursor", 0.6f);
+                } else if (key == SDLK_F5) {
+                    match.cpu_vs_cpu = !match.cpu_vs_cpu;
+                    match.set_characters(sprite_bank, p1_char, p2_char);
                     audio.play_sfx("confirm", 0.6f);
-                } else if (key == SDLK_SPACE) {
-                    ball.launch_shot(smash::ShotType::Drive, 256.0, 12.0, 330.0, 224.0, 210.0);
-                    follow_ball = true;
-                    audio.play_sfx("hit", 0.8f);
-                } else if (key == SDLK_z) {
-                    ball.launch_shot(smash::ShotType::Slice, 200.0, 10.0, 320.0, 315.0, 200.0);
-                    follow_ball = true;
-                    audio.play_sfx("hit", 0.8f);
-                } else if (key == SDLK_x) {
-                    ball.launch_shot(smash::ShotType::Lob, 305.0, 10.0, 320.0, 185.0, 185.0);
-                    follow_ball = true;
-                    audio.play_sfx("hit", 0.8f);
+                } else if (key == SDLK_TAB) {
+                    match.doubles_lines = !match.doubles_lines;
+                    match.ball.doubles_mode = match.doubles_lines;
+                    audio.play_sfx("confirm", 0.6f);
                 } else if (key == SDLK_r) {
-                    cam_x = 128.0;
-                    cam_y = 128.0;
-                    follow_ball = false;
+                    match.reset_match(sprite_bank);
+                    audio.play_sfx("confirm", 0.6f);
                 }
             }
         }
 
         const Uint8* keys = SDL_GetKeyboardState(nullptr);
-        const double pan_speed = 2.5;
-        if (keys[SDL_SCANCODE_LEFT] || keys[SDL_SCANCODE_A]) {
-            cam_x -= pan_speed;
-            follow_ball = false;
-        }
-        if (keys[SDL_SCANCODE_RIGHT] || keys[SDL_SCANCODE_D]) {
-            cam_x += pan_speed;
-            follow_ball = false;
-        }
-        if (keys[SDL_SCANCODE_UP] || keys[SDL_SCANCODE_W]) {
-            cam_y -= pan_speed;
-            follow_ball = false;
-        }
-        if (keys[SDL_SCANCODE_DOWN] || keys[SDL_SCANCODE_S]) {
-            cam_y += pan_speed;
-            follow_ball = false;
-        }
+        const bool raw_drive = keys[SDL_SCANCODE_Z] || keys[SDL_SCANCODE_SPACE];
+        const bool raw_slice = keys[SDL_SCANCODE_X];
+        const bool raw_lob = keys[SDL_SCANCODE_C];
+        const bool raw_smash = keys[SDL_SCANCODE_V];
 
-        const auto& court = assets.courts[static_cast<size_t>(court_id)];
-        const auto ball_events = ball.step(assets, court.bounce_h_0166, court.bounce_v_0168);
-        if (ball_events.bounced) {
-            audio.play_sfx("bounce", 0.7f);
-        }
-        if (ball_events.hit_net || ball_events.clipped_net_cord) {
-            audio.play_sfx("net", 0.75f);
-        }
+        smash::InputState p1_input;
+        p1_input.left = keys[SDL_SCANCODE_LEFT] || keys[SDL_SCANCODE_A];
+        p1_input.right = keys[SDL_SCANCODE_RIGHT] || keys[SDL_SCANCODE_D];
+        p1_input.up = keys[SDL_SCANCODE_UP] || keys[SDL_SCANCODE_W];
+        p1_input.down = keys[SDL_SCANCODE_DOWN] || keys[SDL_SCANCODE_S];
+        p1_input.hit_drive = raw_drive && !prev_drive;
+        p1_input.hit_slice = raw_slice && !prev_slice;
+        p1_input.hit_lob = raw_lob && !prev_lob;
+        p1_input.hit_smash = raw_smash && !prev_smash;
 
-        if (follow_ball && ball.active) {
-            const double target_cx = std::clamp(ball.x - 128.0, 105.0, 156.0);
-            const double target_cy = std::clamp(ball.z - 144.0, 96.0, 150.0);
-            cam_x += (target_cx - cam_x) * 0.15;
-            cam_y += (target_cy - cam_y) * 0.15;
-        }
+        prev_drive = raw_drive;
+        prev_slice = raw_slice;
+        prev_lob = raw_lob;
+        prev_smash = raw_smash;
 
-        cam_x = std::clamp(cam_x, 0.0, 256.0);
-        cam_y = std::clamp(cam_y, 0.0, 288.0);
+        const auto mev = match.step(assets, sprite_bank, p1_input);
+        if (mev.sfx_hit) audio.play_sfx("hit", 0.8f);
+        if (mev.sfx_bounce) audio.play_sfx("bounce", 0.65f);
+        if (mev.sfx_net) audio.play_sfx("net", 0.75f);
+        if (mev.sfx_out) audio.play_sfx("out", 0.7f);
+        if (mev.sfx_fault) audio.play_sfx("fault", 0.7f);
+        if (mev.sfx_win) audio.play_sfx("win", 0.7f);
+
+        // Smooth SNES-range camera tracking around (128, 128)
+        const double focus_x = match.ball.active ? match.ball.x : match.players[0].x;
+        const double focus_z = match.ball.active ? match.ball.z : (match.players[0].z - 32.0);
+        const double target_cx = std::clamp(focus_x - 128.0, 105.0, 156.0);
+        const double target_cy = std::clamp(focus_z - 140.0, 97.0, 146.0);
+        cam_x += (target_cx - cam_x) * 0.14;
+        cam_y += (target_cy - cam_y) * 0.14;
 
         const int icx = static_cast<int>(std::lround(cam_x));
         const int icy = static_cast<int>(std::lround(cam_y));
 
+        const auto& court = assets.courts[static_cast<size_t>(match.court_id)];
         renderer.begin_frame();
-        renderer.draw_court(court_id, doubles_mode, icx, icy);
-        renderer.draw_player_preview(icx, icy);
-        renderer.draw_ball(ball, icx, icy);
-        renderer.draw_hud_panel(court, doubles_mode, ball, icx, icy);
+        renderer.draw_court(match.court_id, match.doubles_lines, icx, icy);
+        renderer.draw_match_entities(match, sprite_bank, icx, icy);
+        renderer.draw_match_hud(match, court, sprite_bank);
         renderer.present();
 
         const Uint32 now = SDL_GetTicks();
@@ -246,6 +282,7 @@ int main(int argc, char* argv[]) {
     }
 
     audio.shutdown();
+    sprite_bank.clear_textures();
     renderer.shutdown();
     SDL_Quit();
     return 0;
