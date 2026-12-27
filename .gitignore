@@ -1,0 +1,18 @@
+# SNES ROM and extracted copyrighted assets
+rom/
+*.sfc
+*.smc
+assets/extracted/
+
+# Build directories and CMake artifacts
+build/
+out/
+cmake-build-*/
+CMakeUserPresets.json
+.vs/
+*.pdb
+*.ilk
+
+# Python cache
+__pycache__/
+*.pyc
